@@ -1,0 +1,30 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+*.tfvars
+!*.tfvars.example
+.terraformrc
+terraform.rc
+
+# Credentials and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+
+# Node.js
+node_modules/
+
+# Logs and temporary files
+*.log
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+dist/
+build/
