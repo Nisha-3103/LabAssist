@@ -31,7 +31,7 @@ variable "admin_source_cidr" {
 variable "vm_size" {
   description = "Azure virtual machine size approved for the lab"
   type        = string
-  default = "Standard_B2ls_v2"
+  default     = "Standard_B2ls_v2"
 }
 
 variable "admin_username" {
