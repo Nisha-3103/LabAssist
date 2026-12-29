@@ -1,0 +1,9 @@
+subscription_id     = "44d80e79-9051-4a78-b819-ed7e1db15997"
+resource_group_name = "RG-Birlasoft20"
+location            = "centralindia"
+admin_source_cidr   = "138.252.201.49/32"
+
+vm_size        = "Standard_B2ls_v2"
+admin_username = "labadmin"
+
+ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF0fC8s6AFXLITtLiDfJUWXGw67tpplgoH7O+qpN07xI labassist-azure-vm"
