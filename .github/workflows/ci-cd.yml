@@ -13,6 +13,29 @@ permissions:
   contents: read
 
 jobs:
+
+  azure-oidc-check:
+    name: Verify Azure OIDC Authentication
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, terraform, package]
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Login to Azure using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Verify Azure login
+        run: |
+          az account show --output table
+
   package:
     name: Package Release Artifact
     runs-on: ubuntu-latest
