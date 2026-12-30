@@ -53,7 +53,22 @@ jobs:
               --auth-mode login \
               --overwrite true
           done
+      - name: Publish latest release manifest
+        run: |
+          set -euo pipefail
+          ZIP_FILE=$(find dist -maxdepth 1 -type f -name 'labassist-*.zip' -print -quit)
+          test -n "$ZIP_FILE"
+          VERSION="${ZIP_FILE##*/labassist-}"
+          VERSION="${VERSION%.zip}"
+          printf '%s\n' "$VERSION" > dist/latest.txt
 
+          az storage blob upload \
+            --account-name labassiststate44d80e79 \
+            --container-name artifacts \
+            --name latest.txt \
+            --file dist/latest.txt \
+            --auth-mode login \
+            --overwrite true
   package:
     name: Package Release Artifact
     runs-on: ubuntu-latest
