@@ -16,7 +16,7 @@ jobs:
 
   azure-oidc-check:
     name: Verify Azure OIDC Authentication
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test, terraform, package]
 
