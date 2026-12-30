@@ -36,6 +36,24 @@ jobs:
         run: |
           az account show --output table
 
+      - name: Download packaged release
+        uses: actions/download-artifact@v4
+        with:
+          name: labassist-release-${{ github.sha }}
+          path: dist/
+
+      - name: Upload release to Azure Blob Storage
+        run: |
+          for file in dist/*; do
+            az storage blob upload \
+              --account-name labassiststate44d80e79 \
+              --container-name artifacts \
+              --name "$(basename "$file")" \
+              --file "$file" \
+              --auth-mode login \
+              --overwrite true
+          done
+
   package:
     name: Package Release Artifact
     runs-on: ubuntu-latest
