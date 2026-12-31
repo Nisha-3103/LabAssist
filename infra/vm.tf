@@ -4,7 +4,12 @@ resource "azurerm_linux_virtual_machine" "labassist_vm" {
   resource_group_name = data.azurerm_resource_group.labassist.name
   location            = data.azurerm_resource_group.labassist.location
   size                = var.vm_size
-
+  identity {
+    type = "UserAssigned"
+    identity_ids = [
+      data.azurerm_user_assigned_identity.labassist_vm.id
+    ]
+  }
   admin_username                  = var.admin_username
   disable_password_authentication = true
 
