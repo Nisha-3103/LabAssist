@@ -15,18 +15,6 @@ resource "azurerm_network_security_group" "labassist_nsg" {
     destination_address_prefix = "*"
   }
 
-  security_rule {
-    name                       = "Allow-HTTP"
-    priority                   = 110
-    direction                  = "Inbound"
-    access                     = "Allow"
-    protocol                   = "Tcp"
-    source_port_range          = "*"
-    destination_port_range     = "80"
-    source_address_prefix      = "*"
-    destination_address_prefix = "*"
-  }
-
   tags = {
     Project     = var.project_name
     Environment = var.environment
