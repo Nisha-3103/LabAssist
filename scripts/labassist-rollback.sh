@@ -41,13 +41,15 @@ fi
 TARGET="$(realpath -e "$TARGET_INPUT")"
 RELEASES_REAL="$(realpath -m "$RELEASES_DIR")"
 
+EXPECTED_RELEASE="$RELEASES_REAL/$VERSION-$EXPECTED_BUILD"
+
 case "$TARGET" in
     /var/www/labassist-v1-backup|/var/www/labassist-v2)
         ;;
-    "$RELEASES_REAL"/*)
+    "$EXPECTED_RELEASE")
         ;;
     *)
-        echo "ERROR: Rollback target is not an approved release directory: $TARGET"
+        echo "ERROR: Rollback target does not match the requested version and build: $TARGET"
         exit 1
         ;;
 esac

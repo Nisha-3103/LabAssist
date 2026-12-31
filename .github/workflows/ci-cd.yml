@@ -116,7 +116,8 @@ jobs:
           ROOT=$(realpath -e "${ROOTS[0]}")
 
           case "$ROOT" in
-            /var/www/labassist-v1-backup|/var/www/labassist-v2|/opt/labassist-deploy/releases/*) ;;
+            /var/www/labassist-v1-backup|/var/www/labassist-v2) ;;
+            /opt/labassist-deploy/releases/*) ;;
             *) echo "Unapproved production root: $ROOT"; exit 1 ;;
           esac
 
@@ -135,6 +136,12 @@ jobs:
 
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$BUILD" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+
+          if [[ "$ROOT" == /opt/labassist-deploy/releases/* &&
+                "$ROOT" != "/opt/labassist-deploy/releases/$VERSION-$BUILD" ]]; then
+            echo "ERROR: Production release path does not match its metadata."
+            exit 1
+          fi
 
           LIVE_VERSION=$(curl -fsS http://localhost/version.json |
             python3 -c 'import json,sys; print(json.load(sys.stdin).get("version", ""))')
@@ -253,7 +260,8 @@ jobs:
           [[ "$PREVIOUS_BUILD" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
 
           case "$PREVIOUS_ROOT" in
-            /var/www/labassist-v1-backup|/var/www/labassist-v2|/opt/labassist-deploy/releases/*) ;;
+            /var/www/labassist-v1-backup|/var/www/labassist-v2) ;;
+            "/opt/labassist-deploy/releases/$PREVIOUS_VERSION-$PREVIOUS_BUILD") ;;
             *) echo "Unapproved rollback target."; exit 1 ;;
           esac
 
