@@ -52,6 +52,22 @@ If deployment fails after the previous release is captured, the workflow attempt
 
 A cleanup step removes only the staging directory for that workflow run.
 
+### Isolated GitHub Actions rollback demonstration
+
+A separate workflow, `rollback-demo.yml`, demonstrates automatic rollback in an isolated GitHub-hosted runner.
+
+| Stage | Result |
+|---|---|
+| Version 1 deployment | SUCCESS |
+| Version 2 deployment | SIMULATED FAILURE |
+| Health check | FAILED AS EXPECTED |
+| Automatic rollback | SUCCESS |
+| Version 1 recovery | VERIFIED |
+
+The demonstration switches the active release to Version 2, detects its failed health check, and restores the previously healthy Version 1.
+
+**Scope:** This is an isolated simulation. It does not deploy, modify, or roll back the Azure production application.
+
 ## Current scope
 
 The application is a static frontend using browser local storage. Terraform is validated in CI but is not used to provision infrastructure by this workflow. VM monitoring is maintained separately.
