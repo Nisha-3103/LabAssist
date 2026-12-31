@@ -1,40 +1,57 @@
 # LabAssist
 
-Static equipment-fault desk, currently version 2.0.1. Ticket data is stored in browser local storage; this is a training demo, not a shared production register. No npm dependencies or Docker are required.
+Static equipment-fault desk application. Ticket data is stored in browser local storage. This is a training demo, not a shared production register.
+
+Production currently runs version **2.0.0**. Version 2.0.1 is blocked from production deployment.
 
 ## Run locally
 
-From the repository root:
+Start the application:
 
-```bash
-python3 -m http.server 8000 --bind 127.0.0.1 --directory site
-node --test tests/tickets.test.js
-```
+    python3 -m http.server 8000 --bind 127.0.0.1 --directory site
 
-Open `http://localhost:8000/`. The demo starts with six tickets; the open-high-priority total is two. The health JSON is a static reachability marker, not a backend health check.
+Run tests:
 
-## GitHub Actions Setup
+    node --test tests/tickets.test.js
 
-The `LabAssist CI` workflow runs tests and offline Terraform checks on pull requests and pushes to `main`. A push to `main` packages `site/` as an immutable version/build ZIP, uploads it and its checksum to the private `artifacts` Blob container, updates `latest.txt`, then invokes the VM deploy script with Azure Run Command. The VM retains releases under `/opt/labassist-deploy/releases/`.
+Open http://localhost:8000/.
 
-Configure these repository or environment variables:
+## GitHub Actions CI/CD
 
-- `AZURE_CLIENT_ID`
-- `AZURE_TENANT_ID`
-- `AZURE_SUBSCRIPTION_ID`
-- `AZURE_RESOURCE_GROUP`
-- `AZURE_VM_NAME`
+The LabAssist CI workflow runs on pull requests and pushes to main.
 
-Configure a protected GitHub Environment named `labassist-production` with required reviewers. The Azure OIDC identity must be allowed to upload/download from the `artifacts` container and run commands on the LabAssist VM. The VM's attached managed identity must be able to read release blobs. Pull request jobs do not receive Azure tokens.
+- Test: application tests and syntax checks.
+- Terraform: formatting and configuration validation.
+- Package: version/build ZIP and SHA-256 checksum.
+- Deployment: runs only on pushes to main after required jobs succeed.
 
-Because the deployment jobs use this environment, the Entra federated credential must trust the environment subject `repo:Nisha-3103/LabAssist:environment:labassist-production`. The previous branch-bound subject will not match; have the trainer update the pre-provisioned trust rather than creating a new identity.
+## SSH configuration
 
-## Manual Rollback
+Configure these GitHub Secrets:
 
-Open **Actions → LabAssist CI → Run workflow**, select the `main` branch, and enter the exact `version` and `build` ID of a retained release. The workflow verifies the ZIP checksum and matching VM release, updates `latest.txt`, invokes the VM rollback script, and checks for a successful version/build marker. It does not rebuild the release or run Terraform.
+- LABASSIST_SSH_HOST
+- LABASSIST_SSH_USER
+- LABASSIST_SSH_PRIVATE_KEY
+- LABASSIST_SSH_KNOWN_HOSTS
 
-If the selected build is not already present under `/opt/labassist-deploy/releases/`, deploy that exact version/build first. Configure the `labassist-production` environment approval before using this workflow.
+The workflow uses SSH and SCP to transfer release files to the Azure VM. The protected GitHub Environment is named labassist-production.
 
-## Current Scope
+## Deployment safety
 
-Terraform currently validates offline in CI; the workflow does not provision infrastructure. Prometheus/Grafana configuration, exported dashboards/alerts, and assessment evidence are not included yet.
+The workflow validates the checksum, version and build ID, captures the current production release, and checks its health before deployment.
+
+Version 2.0.1 is explicitly blocked.
+
+Retained releases are stored under:
+
+    /opt/labassist-deploy/releases/
+
+## Automatic rollback
+
+If deployment fails after the previous release is captured, the workflow attempts automatic rollback and verifies the restored version, build and target directory.
+
+A cleanup step removes only the staging directory for that workflow run.
+
+## Current scope
+
+The application is a static frontend using browser local storage. Terraform is validated in CI but is not used to provision infrastructure by this workflow. VM monitoring is maintained separately.
