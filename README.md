@@ -1,24 +1,40 @@
-# LabAssist — Equipment Fault Desk (v1.0.0)
+# LabAssist
 
-Static HTML, CSS and JavaScript application with simulated tickets. No server-side database, npm install or Docker is required. Local storage is browser-specific and not a shared fault register. Node.js 20+ and Python 3 are recommended.
+Static equipment-fault desk, currently version 2.0.1. Ticket data is stored in browser local storage; this is a training demo, not a shared production register. No npm dependencies or Docker are required.
 
-## Run locally (Windows CMD or PowerShell)
-From this extracted folder:
-```bat
-py -m http.server 8000 --bind 127.0.0.1 --directory site
-```
-If py is unavailable use python; on Linux/macOS use python3. Open http://localhost:8000/. Ctrl+C stops server. Do not double-click index.html because the release JSON may fail under file://.
+## Run locally
 
-Open a second terminal at the same folder:
-```bat
+From the repository root:
+
+```bash
+python3 -m http.server 8000 --bind 127.0.0.1 --directory site
 node --test tests/tickets.test.js
-curl.exe -f http://localhost:8000/health.json
-curl.exe -f http://localhost:8000/version.json
 ```
-On Linux/macOS use curl.
 
-## Expected baseline
-Reset demo if browser has previous data. 6 tickets, 4 open, 2 resolved, release 1.0.0. Category Network and search Wi-Fi yields L103. Clear both filters. Create a High priority Computers ticket "Mouse broken" at Lab B: L107 appears and totals become 7/5/2. Refresh: the ticket persists. Mark L107 resolved: 7/4/3; reopen: 7/5/2. Reset restores 6/4/2. Blank fields are rejected. Six tests pass. Health JSON is a static reachability marker, not a server-side health check.
+Open `http://localhost:8000/`. The demo starts with six tickets; the open-high-priority total is two. The health JSON is a static reachability marker, not a backend health check.
 
-## GitHub Actions workflow inputs
-Only site/ contents are deployable; tests and README stay in the repo. Stage site/ and stamp version.json with release version and unique build/commit ID, archive with index.html at root, calculate SHA-256 and publish GitHub Actions artifact. Use the exact ZIP through deployment and rollback. Students build their Terraform AzureRM configuration with remote Azure Blob state, GitHub Actions workflow, setup, deployment and SRE scripts. No credentials are included. V2 change requirements are in the assignment document; not implemented in v1.
+## GitHub Actions Setup
+
+The `LabAssist CI` workflow runs tests and offline Terraform checks on pull requests and pushes to `main`. A push to `main` packages `site/` as an immutable version/build ZIP, uploads it and its checksum to the private `artifacts` Blob container, updates `latest.txt`, then invokes the VM deploy script with Azure Run Command. The VM retains releases under `/opt/labassist-deploy/releases/`.
+
+Configure these repository or environment variables:
+
+- `AZURE_CLIENT_ID`
+- `AZURE_TENANT_ID`
+- `AZURE_SUBSCRIPTION_ID`
+- `AZURE_RESOURCE_GROUP`
+- `AZURE_VM_NAME`
+
+Configure a protected GitHub Environment named `labassist-production` with required reviewers. The Azure OIDC identity must be allowed to upload/download from the `artifacts` container and run commands on the LabAssist VM. The VM's attached managed identity must be able to read release blobs. Pull request jobs do not receive Azure tokens.
+
+Because the deployment jobs use this environment, the Entra federated credential must trust the environment subject `repo:Nisha-3103/LabAssist:environment:labassist-production`. The previous branch-bound subject will not match; have the trainer update the pre-provisioned trust rather than creating a new identity.
+
+## Manual Rollback
+
+Open **Actions → LabAssist CI → Run workflow**, select the `main` branch, and enter the exact `version` and `build` ID of a retained release. The workflow verifies the ZIP checksum and matching VM release, updates `latest.txt`, invokes the VM rollback script, and checks for a successful version/build marker. It does not rebuild the release or run Terraform.
+
+If the selected build is not already present under `/opt/labassist-deploy/releases/`, deploy that exact version/build first. Configure the `labassist-production` environment approval before using this workflow.
+
+## Current Scope
+
+Terraform currently validates offline in CI; the workflow does not provision infrastructure. Prometheus/Grafana configuration, exported dashboards/alerts, and assessment evidence are not included yet.

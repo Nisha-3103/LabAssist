@@ -9,16 +9,31 @@ on:
     branches:
       - main
 
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Previously deployed release version to restore"
+        required: true
+        type: string
+      build:
+        description: "Exact build ID of the retained release"
+        required: true
+        type: string
+
 permissions:
   contents: read
 
 jobs:
 
   azure-oidc-check:
-    name: Verify Azure OIDC Authentication
+    name: Deploy LabAssist Release
     runs-on: ubuntu-24.04
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test, terraform, package]
+    environment: labassist-production
+    concurrency:
+      group: labassist-deployment
+      cancel-in-progress: false
 
     permissions:
       contents: read
@@ -50,17 +65,17 @@ jobs:
               --container-name artifacts \
               --name "$(basename "$file")" \
               --file "$file" \
-              --auth-mode login \
-              --overwrite true
+              --auth-mode login
           done
       - name: Publish latest release manifest
         run: |
           set -euo pipefail
           ZIP_FILE=$(find dist -maxdepth 1 -type f -name 'labassist-*.zip' -print -quit)
           test -n "$ZIP_FILE"
-          VERSION="${ZIP_FILE##*/labassist-}"
-          VERSION="${VERSION%.zip}"
-          printf '%s\n' "$VERSION" > dist/latest.txt
+          read -r VERSION BUILD_ID < <(unzip -p "$ZIP_FILE" version.json | python3 -c 'import json,sys; release=json.load(sys.stdin); print(release.get("version", ""), release.get("build", ""))')
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$BUILD_ID" == "$GITHUB_SHA" ]]
+          printf '%s %s\n' "$VERSION" "$BUILD_ID" > dist/latest.txt
 
           az storage blob upload \
             --account-name labassiststate44d80e79 \
@@ -69,6 +84,165 @@ jobs:
             --file dist/latest.txt \
             --auth-mode login \
             --overwrite true
+
+      - name: Deploy release to Azure VM
+        env:
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_VM_NAME: ${{ vars.AZURE_VM_NAME }}
+        run: |
+          set -euo pipefail
+          test -n "$AZURE_RESOURCE_GROUP"
+          test -n "$AZURE_VM_NAME"
+
+          ZIP_FILE=$(find dist -maxdepth 1 -type f -name 'labassist-*.zip' -print -quit)
+          read -r RELEASE_VERSION BUILD_ID < <(unzip -p "$ZIP_FILE" version.json | python3 -c 'import json,sys; release=json.load(sys.stdin); print(release.get("version", ""), release.get("build", ""))')
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$BUILD_ID" == "$GITHUB_SHA" ]]
+
+          SCRIPT_URL="https://raw.githubusercontent.com/Nisha-3103/LabAssist/$GITHUB_SHA/scripts/labassist-deploy.sh"
+          RUN_SCRIPT="curl -fsSL '$SCRIPT_URL' -o /tmp/labassist-deploy.sh && chmod 0755 /tmp/labassist-deploy.sh && /tmp/labassist-deploy.sh"
+          RESULT=$(az vm run-command invoke \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name "$AZURE_VM_NAME" \
+            --command-id RunShellScript \
+            --scripts "$RUN_SCRIPT" \
+            --query 'value[0].message' \
+            --output tsv)
+          printf '%s\n' "$RESULT"
+          grep -Fq "DEPLOY_OK version=$RELEASE_VERSION build=$BUILD_ID" <<< "$RESULT"
+
+          {
+            echo "## LabAssist deployment"
+            echo "- Version: $RELEASE_VERSION"
+            echo "- Build: $BUILD_ID"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Result: verified on VM"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  rollback:
+    name: Roll Back LabAssist Release
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: [test, terraform]
+    environment: labassist-production
+    concurrency:
+      group: labassist-deployment
+      cancel-in-progress: false
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Set up Azure CLI session with OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Validate retained release and VM copy
+        id: release
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          BUILD_ID: ${{ inputs.build }}
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_VM_NAME: ${{ vars.AZURE_VM_NAME }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]]
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$BUILD_ID" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+          test -n "$AZURE_RESOURCE_GROUP"
+          test -n "$AZURE_VM_NAME"
+
+          RELEASE_DIR="$RUNNER_TEMP/labassist-release"
+          mkdir -p "$RELEASE_DIR"
+          if [[ "$BUILD_ID" == "local" ]]; then
+            ZIP="labassist-$RELEASE_VERSION.zip"
+            VM_RELEASE_DIR="/opt/labassist-deploy/releases/$RELEASE_VERSION"
+          else
+            ZIP="labassist-$RELEASE_VERSION-$BUILD_ID.zip"
+            VM_RELEASE_DIR="/opt/labassist-deploy/releases/$RELEASE_VERSION-$BUILD_ID"
+          fi
+
+          for FILE in "$ZIP" "$ZIP.sha256"; do
+            az storage blob download \
+              --account-name labassiststate44d80e79 \
+              --container-name artifacts \
+              --name "$FILE" \
+              --file "$RELEASE_DIR/$FILE" \
+              --auth-mode login \
+              --overwrite true
+          done
+
+          (cd "$RELEASE_DIR" && sha256sum -c "$ZIP.sha256")
+          read -r RELEASE_VERSION_IN_ZIP BUILD_ID_IN_ZIP < <(unzip -p "$RELEASE_DIR/$ZIP" version.json | python3 -c 'import json,sys; release=json.load(sys.stdin); print(release.get("version", ""), release.get("build", ""))')
+          test "$RELEASE_VERSION_IN_ZIP" = "$RELEASE_VERSION"
+          test "$BUILD_ID_IN_ZIP" = "$BUILD_ID"
+
+          CHECK_SCRIPT="RELEASE_DIR='$VM_RELEASE_DIR'; test -f \"\$RELEASE_DIR/version.json\"; grep -Fq '\"build\": \"$BUILD_ID\"' \"\$RELEASE_DIR/version.json\"; echo 'RELEASE_PRESENT version=$RELEASE_VERSION build=$BUILD_ID'"
+          CHECK_RESULT=$(az vm run-command invoke \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name "$AZURE_VM_NAME" \
+            --command-id RunShellScript \
+            --scripts "$CHECK_SCRIPT" \
+            --query 'value[0].message' \
+            --output tsv)
+          printf '%s\n' "$CHECK_RESULT"
+          grep -Fq "RELEASE_PRESENT version=$RELEASE_VERSION build=$BUILD_ID" <<< "$CHECK_RESULT"
+
+          echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Point deployment timer at selected release
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          BUILD_ID: ${{ steps.release.outputs.build }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_ID" == "local" ]]; then
+            printf '%s\n' "$RELEASE_VERSION" > "$RUNNER_TEMP/latest.txt"
+          else
+            printf '%s %s\n' "$RELEASE_VERSION" "$BUILD_ID" > "$RUNNER_TEMP/latest.txt"
+          fi
+          az storage blob upload \
+            --account-name labassiststate44d80e79 \
+            --container-name artifacts \
+            --name latest.txt \
+            --file "$RUNNER_TEMP/latest.txt" \
+            --auth-mode login \
+            --overwrite true
+
+      - name: Roll back VM and verify live release
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          BUILD_ID: ${{ steps.release.outputs.build }}
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_VM_NAME: ${{ vars.AZURE_VM_NAME }}
+        run: |
+          set -euo pipefail
+          SCRIPT_URL="https://raw.githubusercontent.com/Nisha-3103/LabAssist/$GITHUB_SHA/scripts/labassist-rollback.sh"
+          RUN_SCRIPT="curl -fsSL '$SCRIPT_URL' -o /usr/local/sbin/labassist-rollback.sh && chmod 0755 /usr/local/sbin/labassist-rollback.sh && /usr/local/sbin/labassist-rollback.sh '$RELEASE_VERSION' '$BUILD_ID'"
+
+          RESULT=$(az vm run-command invoke \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name "$AZURE_VM_NAME" \
+            --command-id RunShellScript \
+            --scripts "$RUN_SCRIPT" \
+            --query 'value[0].message' \
+            --output tsv)
+          printf '%s\n' "$RESULT"
+          grep -Fq "ROLLBACK_OK version=$RELEASE_VERSION build=$BUILD_ID" <<< "$RESULT"
+
+          {
+            echo "## LabAssist rollback"
+            echo "- Version: $RELEASE_VERSION"
+            echo "- Build: $BUILD_ID"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Result: verified on VM"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   package:
     name: Package Release Artifact
     runs-on: ubuntu-latest
@@ -90,17 +264,18 @@ jobs:
 
       - name: Create release ZIP
         run: |
-          mkdir -p dist
-          cd site
-          zip -r "../dist/labassist-${{ steps.version.outputs.version }}.zip" .
-          cd ..
+          set -euo pipefail
+          mkdir -p dist/site
+          cp -R site/. dist/site/
+          node -e 'const fs = require("fs"); const p = "dist/site/version.json"; const release = JSON.parse(fs.readFileSync(p, "utf8")); release.build = process.env.GITHUB_SHA; fs.writeFileSync(p, JSON.stringify(release, null, 2) + "\n");'
+          (cd dist/site && zip -r "../labassist-${{ steps.version.outputs.version }}-${GITHUB_SHA}.zip" .)
 
       - name: Generate SHA-256 checksum
         run: |
           cd dist
-          sha256sum "labassist-${{ steps.version.outputs.version }}.zip" \
-            > "labassist-${{ steps.version.outputs.version }}.zip.sha256"
-          sha256sum -c "labassist-${{ steps.version.outputs.version }}.zip.sha256"
+          sha256sum "labassist-${{ steps.version.outputs.version }}-${GITHUB_SHA}.zip" \
+            > "labassist-${{ steps.version.outputs.version }}-${GITHUB_SHA}.zip.sha256"
+          sha256sum -c "labassist-${{ steps.version.outputs.version }}-${GITHUB_SHA}.zip.sha256"
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
@@ -125,6 +300,14 @@ jobs:
 
       - name: Run ticket tests
         run: node --test tests/tickets.test.js
+
+      - name: Check JavaScript, JSON, and shell syntax
+        run: |
+          node --check site/app.js
+          node --check site/tickets.js
+          node -e "JSON.parse(require('fs').readFileSync('site/version.json'))"
+          node -e "JSON.parse(require('fs').readFileSync('site/health.json'))"
+          bash -n scripts/labassist-deploy.sh scripts/labassist-rollback.sh
 
   terraform:
     name: Validate Terraform
