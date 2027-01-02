@@ -182,6 +182,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Transfer release and deployment script
+        id: staging
         env:
           SSH_DIR: ${{ steps.ssh.outputs.dir }}
           SSH_HOST: ${{ secrets.LABASSIST_SSH_HOST }}
@@ -200,13 +201,14 @@ jobs:
             -o StrictHostKeyChecking=yes \
             "$SSH_TARGET" "mkdir -p '$REMOTE_DIR'"
 
+          echo "created=true" >> "$GITHUB_OUTPUT"
+
           scp -i "$SSH_DIR/id_ed25519" \
             -o IdentitiesOnly=yes \
             -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
             -o StrictHostKeyChecking=yes \
             "$ZIP_FILE" "$CHECKSUM_FILE" scripts/labassist-deploy.sh \
             "$SSH_TARGET:$REMOTE_DIR/"
-
       - name: Deploy release to Azure VM
         id: deploy
         env:
@@ -296,7 +298,7 @@ jobs:
 
 
       - name: Clean up run-specific staging directory
-        if: ${{ always() && steps.ssh.outputs.dir != '' }}
+        if: ${{ always() && steps.staging.outputs.created == 'true' }}
         env:
           SSH_DIR: ${{ steps.ssh.outputs.dir }}
           SSH_HOST: ${{ secrets.LABASSIST_SSH_HOST }}
