@@ -9,23 +9,13 @@ on:
     branches:
       - main
 
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Previously deployed release version to restore"
-        required: true
-        type: string
-      build:
-        description: "Exact build ID of the retained release"
-        required: true
-        type: string
 
 permissions:
   contents: read
 
 jobs:
 
-  azure-oidc-check:
+  ssh-deploy:
     name: Deploy LabAssist Release
     runs-on: ubuntu-24.04
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -34,22 +24,27 @@ jobs:
     concurrency:
       group: labassist-deployment
       cancel-in-progress: false
-
     permissions:
       contents: read
-      id-token: write
 
     steps:
-      - name: Login to Azure using OIDC
-        uses: azure/login@v2
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Verify Azure login
+      - name: Configure SSH
+        id: ssh
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.LABASSIST_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.LABASSIST_SSH_KNOWN_HOSTS }}
         run: |
-          az account show --output table
+          set -euo pipefail
+          SSH_DIR="$RUNNER_TEMP/labassist-ssh"
+          mkdir -p "$SSH_DIR"
+          chmod 700 "$SSH_DIR"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$SSH_DIR/id_ed25519"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$SSH_DIR/known_hosts"
+          chmod 600 "$SSH_DIR/id_ed25519" "$SSH_DIR/known_hosts"
+          echo "dir=$SSH_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Download packaged release
         uses: actions/download-artifact@v4
@@ -57,57 +52,187 @@ jobs:
           name: labassist-release-${{ github.sha }}
           path: dist/
 
-      - name: Upload release to Azure Blob Storage
-        run: |
-          for file in dist/*; do
-            az storage blob upload \
-              --account-name labassiststate44d80e79 \
-              --container-name artifacts \
-              --name "$(basename "$file")" \
-              --file "$file" \
-              --auth-mode login
-          done
-      - name: Publish latest release manifest
+      - name: Validate candidate release
+        id: candidate
         run: |
           set -euo pipefail
-          ZIP_FILE=$(find dist -maxdepth 1 -type f -name 'labassist-*.zip' -print -quit)
-          test -n "$ZIP_FILE"
-          read -r VERSION BUILD_ID < <(unzip -p "$ZIP_FILE" version.json | python3 -c 'import json,sys; release=json.load(sys.stdin); print(release.get("version", ""), release.get("build", ""))')
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$BUILD_ID" == "$GITHUB_SHA" ]]
-          printf '%s %s\n' "$VERSION" "$BUILD_ID" > dist/latest.txt
 
-          az storage blob upload \
-            --account-name labassiststate44d80e79 \
-            --container-name artifacts \
-            --name latest.txt \
-            --file dist/latest.txt \
-            --auth-mode login \
-            --overwrite true
+          mapfile -t ZIP_FILES < <(find dist -maxdepth 1 -type f -name 'labassist-*.zip')
+          [[ "${#ZIP_FILES[@]}" -eq 1 ]]
 
-      - name: Deploy release to Azure VM
-        env:
-          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
-          AZURE_VM_NAME: ${{ vars.AZURE_VM_NAME }}
-        run: |
-          set -euo pipefail
-          test -n "$AZURE_RESOURCE_GROUP"
-          test -n "$AZURE_VM_NAME"
+          ZIP_FILE="${ZIP_FILES[0]}"
+          CHECKSUM_FILE="$ZIP_FILE.sha256"
+          test -f "$CHECKSUM_FILE"
 
-          ZIP_FILE=$(find dist -maxdepth 1 -type f -name 'labassist-*.zip' -print -quit)
-          read -r RELEASE_VERSION BUILD_ID < <(unzip -p "$ZIP_FILE" version.json | python3 -c 'import json,sys; release=json.load(sys.stdin); print(release.get("version", ""), release.get("build", ""))')
+          (cd dist && sha256sum --check --strict "$(basename "$CHECKSUM_FILE")")
+
+          read -r RELEASE_VERSION BUILD_ID < <(
+            unzip -p "$ZIP_FILE" version.json |
+            python3 -c 'import json,sys; r=json.load(sys.stdin); print(r.get("version", ""), r.get("build", ""))'
+          )
+
           [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$BUILD_ID" == "$GITHUB_SHA" ]]
 
-          SCRIPT_URL="https://raw.githubusercontent.com/Nisha-3103/LabAssist/$GITHUB_SHA/scripts/labassist-deploy.sh"
-          RUN_SCRIPT="curl -fsSL '$SCRIPT_URL' -o /tmp/labassist-deploy.sh && chmod 0755 /tmp/labassist-deploy.sh && /tmp/labassist-deploy.sh"
-          RESULT=$(az vm run-command invoke \
-            --resource-group "$AZURE_RESOURCE_GROUP" \
-            --name "$AZURE_VM_NAME" \
-            --command-id RunShellScript \
-            --scripts "$RUN_SCRIPT" \
-            --query 'value[0].message' \
-            --output tsv)
+          if [[ "$RELEASE_VERSION" == "2.0.1" ]]; then
+            echo "::error::Production deployment of version 2.0.1 is blocked."
+            exit 1
+          fi
+
+          {
+            echo "version=$RELEASE_VERSION"
+            echo "build=$BUILD_ID"
+            echo "zip=$ZIP_FILE"
+            echo "checksum=$CHECKSUM_FILE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Capture current production release
+        id: capture
+        env:
+          SSH_DIR: ${{ steps.ssh.outputs.dir }}
+          SSH_HOST: ${{ secrets.LABASSIST_SSH_HOST }}
+          SSH_USER: ${{ secrets.LABASSIST_SSH_USER }}
+        run: |
+          set -euo pipefail
+          SSH_TARGET="$SSH_USER@$SSH_HOST"
+
+          RESULT=$(ssh \
+            -i "$SSH_DIR/id_ed25519" \
+            -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            -o StrictHostKeyChecking=yes \
+            "$SSH_TARGET" 'sudo bash -s' <<'REMOTE'
+          set -euo pipefail
+          CONFIG="/etc/nginx/sites-available/labassist"
+
+          mapfile -t ROOTS < <(
+            awk '/^[[:space:]]*root[[:space:]]+/ {
+              gsub(";", "", $2)
+              print $2
+            }' "$CONFIG"
+          )
+
+          [[ "${#ROOTS[@]}" -eq 1 ]]
+          ROOT=$(realpath -e "${ROOTS[0]}")
+
+          case "$ROOT" in
+            /var/www/labassist-v1-backup|/var/www/labassist-v2) ;;
+            /opt/labassist-deploy/releases/*) ;;
+            *) echo "Unapproved production root: $ROOT"; exit 1 ;;
+          esac
+
+          for file in index.html version.json health.json; do
+            test -f "$ROOT/$file"
+          done
+
+          read -r VERSION BUILD < <(
+            python3 - "$ROOT/version.json" <<'PYTHON'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              data = json.load(f)
+          print(data.get("version", ""), data.get("build", ""))
+          PYTHON
+          )
+
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$BUILD" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+
+          if [[ "$ROOT" == /opt/labassist-deploy/releases/* &&
+                "$ROOT" != "/opt/labassist-deploy/releases/$VERSION-$BUILD" ]]; then
+            echo "ERROR: Production release path does not match its metadata."
+            exit 1
+          fi
+
+          LIVE_VERSION=$(curl -fsS http://localhost/version.json |
+            python3 -c 'import json,sys; print(json.load(sys.stdin).get("version", ""))')
+          LIVE_BUILD=$(curl -fsS http://localhost/version.json |
+            python3 -c 'import json,sys; print(json.load(sys.stdin).get("build", ""))')
+          LIVE_HEALTH=$(curl -fsS http://localhost/health.json |
+            python3 -c 'import json,sys; print(json.load(sys.stdin).get("status", ""))')
+
+          [[ "$LIVE_VERSION" == "$VERSION" ]]
+          [[ "$LIVE_BUILD" == "$BUILD" ]]
+          [[ "$LIVE_HEALTH" == "ok" ]]
+
+          printf 'PREVIOUS_RELEASE root=%s version=%s build=%s\n' "$ROOT" "$VERSION" "$BUILD"
+          REMOTE
+          )
+
+          printf '%s\n' "$RESULT"
+
+          MARKER=$(grep -o 'PREVIOUS_RELEASE root=[^[:space:]]* version=[^[:space:]]* build=[^[:space:]]*' <<< "$RESULT" | tail -n1)
+          test -n "$MARKER"
+
+          ROOT=$(sed -n 's/.*root=\([^ ]*\).*/\1/p' <<< "$MARKER")
+          VERSION=$(sed -n 's/.*version=\([^ ]*\).*/\1/p' <<< "$MARKER")
+          BUILD=$(sed -n 's/.*build=\([^ ]*\).*/\1/p' <<< "$MARKER")
+
+          {
+            echo "root=$ROOT"
+            echo "version=$VERSION"
+            echo "build=$BUILD"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Previous production release captured"
+            echo "- Version: $VERSION"
+            echo "- Build: $BUILD"
+            echo "- Root: $ROOT"
+            echo "- Health: verified"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Transfer release and deployment script
+        env:
+          SSH_DIR: ${{ steps.ssh.outputs.dir }}
+          SSH_HOST: ${{ secrets.LABASSIST_SSH_HOST }}
+          SSH_USER: ${{ secrets.LABASSIST_SSH_USER }}
+          ZIP_FILE: ${{ steps.candidate.outputs.zip }}
+          CHECKSUM_FILE: ${{ steps.candidate.outputs.checksum }}
+        run: |
+          set -euo pipefail
+
+          SSH_TARGET="$SSH_USER@$SSH_HOST"
+          REMOTE_DIR="/opt/labassist-deploy/staging/gha-$GITHUB_SHA"
+
+          ssh -i "$SSH_DIR/id_ed25519" \
+            -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            -o StrictHostKeyChecking=yes \
+            "$SSH_TARGET" "mkdir -p '$REMOTE_DIR'"
+
+          scp -i "$SSH_DIR/id_ed25519" \
+            -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            -o StrictHostKeyChecking=yes \
+            "$ZIP_FILE" "$CHECKSUM_FILE" scripts/labassist-deploy.sh \
+            "$SSH_TARGET:$REMOTE_DIR/"
+
+      - name: Deploy release to Azure VM
+        id: deploy
+        env:
+          SSH_DIR: ${{ steps.ssh.outputs.dir }}
+          SSH_HOST: ${{ secrets.LABASSIST_SSH_HOST }}
+          SSH_USER: ${{ secrets.LABASSIST_SSH_USER }}
+          RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
+          BUILD_ID: ${{ steps.candidate.outputs.build }}
+          ZIP_FILE: ${{ steps.candidate.outputs.zip }}
+          CHECKSUM_FILE: ${{ steps.candidate.outputs.checksum }}
+        run: |
+          set -euo pipefail
+
+          SSH_TARGET="$SSH_USER@$SSH_HOST"
+          REMOTE_DIR="/opt/labassist-deploy/staging/gha-$GITHUB_SHA"
+
+          ZIP_NAME=$(basename "$ZIP_FILE")
+          CHECKSUM_NAME=$(basename "$CHECKSUM_FILE")
+
+          RESULT=$(ssh -i "$SSH_DIR/id_ed25519" \
+            -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            -o StrictHostKeyChecking=yes \
+            "$SSH_TARGET" \
+            "sudo bash '$REMOTE_DIR/labassist-deploy.sh' '$REMOTE_DIR/$ZIP_NAME' '$REMOTE_DIR/$CHECKSUM_NAME' '$RELEASE_VERSION' '$BUILD_ID'")
+
           printf '%s\n' "$RESULT"
           grep -Fq "DEPLOY_OK version=$RELEASE_VERSION build=$BUILD_ID" <<< "$RESULT"
 
@@ -115,133 +240,94 @@ jobs:
             echo "## LabAssist deployment"
             echo "- Version: $RELEASE_VERSION"
             echo "- Build: $BUILD_ID"
-            echo "- Commit: $GITHUB_SHA"
-            echo "- Result: verified on VM"
+            echo "- Result: deployment verified"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  rollback:
-    name: Roll Back LabAssist Release
-    runs-on: ubuntu-24.04
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    needs: [test, terraform]
-    environment: labassist-production
-    concurrency:
-      group: labassist-deployment
-      cancel-in-progress: false
-
-    permissions:
-      contents: read
-      id-token: write
-
-    steps:
-      - name: Set up Azure CLI session with OIDC
-        uses: azure/login@v2
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Validate retained release and VM copy
-        id: release
+      - name: Automatically roll back after deployment failure
+        id: auto_rollback
+        if: ${{ failure() && steps.capture.outputs.version != '' && steps.deploy.outcome == 'failure' }}
         env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          BUILD_ID: ${{ inputs.build }}
-          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
-          AZURE_VM_NAME: ${{ vars.AZURE_VM_NAME }}
+          SSH_DIR: ${{ steps.ssh.outputs.dir }}
+          SSH_HOST: ${{ secrets.LABASSIST_SSH_HOST }}
+          SSH_USER: ${{ secrets.LABASSIST_SSH_USER }}
+          PREVIOUS_VERSION: ${{ steps.capture.outputs.version }}
+          PREVIOUS_BUILD: ${{ steps.capture.outputs.build }}
+          PREVIOUS_ROOT: ${{ steps.capture.outputs.root }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" == "refs/heads/main" ]]
-          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$BUILD_ID" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
-          test -n "$AZURE_RESOURCE_GROUP"
-          test -n "$AZURE_VM_NAME"
 
-          RELEASE_DIR="$RUNNER_TEMP/labassist-release"
-          mkdir -p "$RELEASE_DIR"
-          if [[ "$BUILD_ID" == "local" ]]; then
-            ZIP="labassist-$RELEASE_VERSION.zip"
-            VM_RELEASE_DIR="/opt/labassist-deploy/releases/$RELEASE_VERSION"
-          else
-            ZIP="labassist-$RELEASE_VERSION-$BUILD_ID.zip"
-            VM_RELEASE_DIR="/opt/labassist-deploy/releases/$RELEASE_VERSION-$BUILD_ID"
-          fi
+          [[ "$PREVIOUS_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$PREVIOUS_BUILD" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
 
-          for FILE in "$ZIP" "$ZIP.sha256"; do
-            az storage blob download \
-              --account-name labassiststate44d80e79 \
-              --container-name artifacts \
-              --name "$FILE" \
-              --file "$RELEASE_DIR/$FILE" \
-              --auth-mode login \
-              --overwrite true
-          done
+          case "$PREVIOUS_ROOT" in
+            /var/www/labassist-v1-backup|/var/www/labassist-v2) ;;
+            "/opt/labassist-deploy/releases/$PREVIOUS_VERSION-$PREVIOUS_BUILD") ;;
+            *) echo "Unapproved rollback target."; exit 1 ;;
+          esac
 
-          (cd "$RELEASE_DIR" && sha256sum -c "$ZIP.sha256")
-          read -r RELEASE_VERSION_IN_ZIP BUILD_ID_IN_ZIP < <(unzip -p "$RELEASE_DIR/$ZIP" version.json | python3 -c 'import json,sys; release=json.load(sys.stdin); print(release.get("version", ""), release.get("build", ""))')
-          test "$RELEASE_VERSION_IN_ZIP" = "$RELEASE_VERSION"
-          test "$BUILD_ID_IN_ZIP" = "$BUILD_ID"
+          SSH_TARGET="$SSH_USER@$SSH_HOST"
+          REMOTE_DIR="/opt/labassist-deploy/staging/gha-$GITHUB_SHA"
 
-          CHECK_SCRIPT="RELEASE_DIR='$VM_RELEASE_DIR'; test -f \"\$RELEASE_DIR/version.json\"; grep -Fq '\"build\": \"$BUILD_ID\"' \"\$RELEASE_DIR/version.json\"; echo 'RELEASE_PRESENT version=$RELEASE_VERSION build=$BUILD_ID'"
-          CHECK_RESULT=$(az vm run-command invoke \
-            --resource-group "$AZURE_RESOURCE_GROUP" \
-            --name "$AZURE_VM_NAME" \
-            --command-id RunShellScript \
-            --scripts "$CHECK_SCRIPT" \
-            --query 'value[0].message' \
-            --output tsv)
-          printf '%s\n' "$CHECK_RESULT"
-          grep -Fq "RELEASE_PRESENT version=$RELEASE_VERSION build=$BUILD_ID" <<< "$CHECK_RESULT"
+          scp -i "$SSH_DIR/id_ed25519" \
+            -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            -o StrictHostKeyChecking=yes \
+            scripts/labassist-rollback.sh \
+            "$SSH_TARGET:$REMOTE_DIR/"
 
-          echo "version=$RELEASE_VERSION" >> "$GITHUB_OUTPUT"
-          echo "build=$BUILD_ID" >> "$GITHUB_OUTPUT"
+          RESULT=$(ssh -i "$SSH_DIR/id_ed25519" \
+            -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            -o StrictHostKeyChecking=yes \
+            "$SSH_TARGET" \
+            "sudo bash '$REMOTE_DIR/labassist-rollback.sh' '$PREVIOUS_VERSION' '$PREVIOUS_BUILD' '$PREVIOUS_ROOT'")
 
-      - name: Point deployment timer at selected release
-        env:
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
-          BUILD_ID: ${{ steps.release.outputs.build }}
-        run: |
-          set -euo pipefail
-          if [[ "$BUILD_ID" == "local" ]]; then
-            printf '%s\n' "$RELEASE_VERSION" > "$RUNNER_TEMP/latest.txt"
-          else
-            printf '%s %s\n' "$RELEASE_VERSION" "$BUILD_ID" > "$RUNNER_TEMP/latest.txt"
-          fi
-          az storage blob upload \
-            --account-name labassiststate44d80e79 \
-            --container-name artifacts \
-            --name latest.txt \
-            --file "$RUNNER_TEMP/latest.txt" \
-            --auth-mode login \
-            --overwrite true
-
-      - name: Roll back VM and verify live release
-        env:
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
-          BUILD_ID: ${{ steps.release.outputs.build }}
-          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
-          AZURE_VM_NAME: ${{ vars.AZURE_VM_NAME }}
-        run: |
-          set -euo pipefail
-          SCRIPT_URL="https://raw.githubusercontent.com/Nisha-3103/LabAssist/$GITHUB_SHA/scripts/labassist-rollback.sh"
-          RUN_SCRIPT="curl -fsSL '$SCRIPT_URL' -o /usr/local/sbin/labassist-rollback.sh && chmod 0755 /usr/local/sbin/labassist-rollback.sh && /usr/local/sbin/labassist-rollback.sh '$RELEASE_VERSION' '$BUILD_ID'"
-
-          RESULT=$(az vm run-command invoke \
-            --resource-group "$AZURE_RESOURCE_GROUP" \
-            --name "$AZURE_VM_NAME" \
-            --command-id RunShellScript \
-            --scripts "$RUN_SCRIPT" \
-            --query 'value[0].message' \
-            --output tsv)
           printf '%s\n' "$RESULT"
-          grep -Fq "ROLLBACK_OK version=$RELEASE_VERSION build=$BUILD_ID" <<< "$RESULT"
+          grep -Fq "ROLLBACK_OK version=$PREVIOUS_VERSION build=$PREVIOUS_BUILD" <<< "$RESULT"
+          grep -Fq "ROLLBACK_TARGET=$PREVIOUS_ROOT" <<< "$RESULT"
 
           {
-            echo "## LabAssist rollback"
-            echo "- Version: $RELEASE_VERSION"
-            echo "- Build: $BUILD_ID"
-            echo "- Commit: $GITHUB_SHA"
-            echo "- Result: verified on VM"
+            echo "## Automatic rollback"
+            echo "- Restored version: $PREVIOUS_VERSION"
+            echo "- Build: $PREVIOUS_BUILD"
+            echo "- Target: $PREVIOUS_ROOT"
+            echo "- Result: rollback verified successfully"
           } >> "$GITHUB_STEP_SUMMARY"
+
+
+      - name: Clean up run-specific staging directory
+        if: ${{ always() && steps.ssh.outputs.dir != '' }}
+        env:
+          SSH_DIR: ${{ steps.ssh.outputs.dir }}
+          SSH_HOST: ${{ secrets.LABASSIST_SSH_HOST }}
+          SSH_USER: ${{ secrets.LABASSIST_SSH_USER }}
+        run: |
+          set -euo pipefail
+
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          SSH_TARGET="$SSH_USER@$SSH_HOST"
+          REMOTE_DIR="/opt/labassist-deploy/staging/gha-$GITHUB_SHA"
+
+          ssh -i "$SSH_DIR/id_ed25519" \
+            -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+            -o StrictHostKeyChecking=yes \
+            "$SSH_TARGET" "bash -s -- '$REMOTE_DIR'" <<'REMOTE'
+          set -euo pipefail
+          REMOTE_DIR="$1"
+
+          if [[ ! "$REMOTE_DIR" =~ ^/opt/labassist-deploy/staging/gha-[0-9a-f]{40}$ ]]; then
+            echo "ERROR: Refusing unsafe staging cleanup path."
+            exit 1
+          fi
+
+          if [[ -d "$REMOTE_DIR" ]]; then
+            rm -rf -- "$REMOTE_DIR"
+            echo "STAGING_CLEANUP_OK"
+          else
+            echo "STAGING_ALREADY_ABSENT"
+          fi
+          REMOTE
 
   package:
     name: Package Release Artifact

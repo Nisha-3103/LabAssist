@@ -1,0 +1,96 @@
+name: LabAssist Automatic Rollback Demo
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  rollback-demo:
+    name: Demonstrate Version 2 Failure and Version 1 Recovery
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Simulate deployment failure and automatic rollback
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          DEMO_ROOT=$(mktemp -d)
+          trap 'rm -rf "$DEMO_ROOT"' EXIT
+
+          RELEASES="$DEMO_ROOT/releases"
+          ACTIVE="$DEMO_ROOT/active"
+
+          mkdir -p "$RELEASES/version-1" "$RELEASES/version-2"
+
+          echo "1.0.0" > "$RELEASES/version-1/version.txt"
+          echo "healthy" > "$RELEASES/version-1/health.txt"
+
+          echo "2.0.0" > "$RELEASES/version-2/version.txt"
+          echo "failed" > "$RELEASES/version-2/health.txt"
+
+          echo "=== STEP 1: Version 1 is deployed ==="
+          ln -s "$RELEASES/version-1" "$ACTIVE"
+
+          [[ "$(cat "$ACTIVE/version.txt")" == "1.0.0" ]]
+          [[ "$(cat "$ACTIVE/health.txt")" == "healthy" ]]
+
+          echo "VERSION_1_HEALTHY"
+
+          echo "=== STEP 2: Attempt to deploy Version 2 ==="
+          ln -sfn "$RELEASES/version-2" "$ACTIVE"
+
+          CURRENT_VERSION=$(cat "$ACTIVE/version.txt")
+          echo "Deployment candidate: $CURRENT_VERSION"
+
+          echo "=== STEP 3: Check Version 2 health ==="
+
+          if [[ "$(cat "$ACTIVE/health.txt")" != "healthy" ]]; then
+            echo "HEALTH_CHECK_FAILED"
+            echo "Version 2 deployment is considered unsuccessful."
+
+            echo "=== STEP 4: AUTOMATIC ROLLBACK ==="
+            echo "Restoring previous working release..."
+
+            ln -sfn "$RELEASES/version-1" "$ACTIVE"
+          else
+            echo "ERROR: Expected simulated failure did not occur."
+            exit 1
+          fi
+
+          echo "=== STEP 5: Verify Version 1 recovery ==="
+
+          RESTORED_VERSION=$(cat "$ACTIVE/version.txt")
+          RESTORED_HEALTH=$(cat "$ACTIVE/health.txt")
+
+          [[ "$RESTORED_VERSION" == "1.0.0" ]]
+          [[ "$RESTORED_HEALTH" == "healthy" ]]
+
+          echo "ROLLBACK_SUCCESS"
+          echo "Restored version: $RESTORED_VERSION"
+          echo "Final health: $RESTORED_HEALTH"
+
+          {
+            echo "## Automatic Rollback Demonstration"
+            echo ""
+            echo "| Stage | Result |"
+            echo "|---|---|"
+            echo "| Version 1 deployment | SUCCESS |"
+            echo "| Version 2 deployment | SIMULATED FAILURE |"
+            echo "| Health check | FAILED AS EXPECTED |"
+            echo "| Automatic rollback | SUCCESS |"
+            echo "| Version 1 recovery | VERIFIED |"
+            echo ""
+            echo "**Final active version:** $RESTORED_VERSION"
+            echo ""
+            echo "**Final health:** $RESTORED_HEALTH"
+            echo ""
+            echo "> This was an isolated GitHub-hosted simulation. No Azure production resources were changed."
+          } >> "$GITHUB_STEP_SUMMARY"
